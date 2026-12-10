@@ -67,7 +67,7 @@ unset RUSTFLAGS
 X64="target/x86_64-pc-windows-msvc/release"; X86="target/i686-pc-windows-msvc/release"
 
 # 4) 組裝暫存目錄（結構同 xtask build-installer）
-rm -rf "$STAGE"; mkdir -p "$STAGE"/{Dictionary,x64,x86} dist
+rm -rf "$STAGE"; mkdir -p "$STAGE"/{Dictionary/domains,x64,x86} dist
 cp "installer/$WXS" "$STAGE/windows-chewing-tsf.wxs"
 cat > "$STAGE/version.wxi" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -81,6 +81,7 @@ cp "$OFF"/{chewing.ico,chewing-cli.exe,chewing-editor.exe,ChewingPreferences.exe
 cp "$X64/tsfreg.exe" "$STAGE/"
 for f in static_dict static_words static_lm rare_dict; do cp "analyze/p0/dict-rebuild/$f.bin" "$STAGE/Dictionary/"; done
 cp libchewing/data/misc/swkb.dat libchewing/data/misc/symbols.dat "$STAGE/Dictionary/"
+cp data/domains/domains.ini data/domains/*.csv "$STAGE/Dictionary/domains/"   # 領域詞庫（依程式／前後文切換，登錄值 ContextDomains=1 才啟用）
 cp "$X64/chewing_tip.dll" "$STAGE/x64/chewing_tip_x64.dll"          # 實作 DLL（安裝到 <版號>\chewing_tip_impl.dll）
 [ "$LAYOUT" = versioned ] && cp "$X64/chewing_tip_stub.dll" "$STAGE/x64/chewing_tip_stub.dll"      # 穩定啟動器（唯一被登錄的 COM 伺服器，不隨版本改名）
 cp "$X86/chewing_tip.dll" "$STAGE/x86/chewing_tip.dll"

@@ -3,7 +3,10 @@
 
 use std::{
     ffi::{c_int, c_void},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use logforth::record::{Level, LevelFilter};
@@ -23,6 +26,44 @@ use crate::{
 };
 
 pub(crate) static G_HINSTANCE: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn schedule_update_check() {
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    };
+    use windows::core::PCWSTR;
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static MODULE_PINNED: OnceLock<bool> = OnceLock::new();
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    // The worker can outlive the TSF service that started it.
+    let pinned = MODULE_PINNED.get_or_init(|| unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            PCWSTR(schedule_update_check as *const () as *const u16),
+            &mut Default::default(),
+        )
+        .is_ok()
+    });
+    if !pinned {
+        RUNNING.store(false, Ordering::Release);
+        return;
+    }
+
+    if let Err(error) = std::thread::Builder::new()
+        .name("chewing-update".into())
+        .spawn(|| {
+            chewing_tip_core::update::check_for_update();
+            RUNNING.store(false, Ordering::Release);
+        })
+    {
+        RUNNING.store(false, Ordering::Release);
+        log::error!("Unable to start update check: {error}");
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "system" fn DllMain(

@@ -17,6 +17,7 @@ use log::{debug, error, info, warn};
 use scoped_error::{ErrorExt, bail, expect_error, impl_context_error};
 
 pub use self::{abbrev::AbbrevTable, selection::symbol::SymbolSelector};
+pub use self::domain::{DEFAULT_DOMAIN_WEIGHT, parse_domain_phrases};
 use self::{
     composition_editor::CompositionEditor,
     keybind::Prefix,
@@ -39,10 +40,11 @@ use crate::{
     model::WordId,
     path::SearchPath,
     user::{HistoryDict, SessionHistoryDict, UserDict, migrate_v3_to_v4, should_migrate_from_v3},
-    zhuyin::Syllable,
+    zhuyin::{Syllable, SyllableVec},
 };
 
 mod abbrev;
+mod domain;
 pub mod action;
 pub mod legacy_order;
 mod composition_editor;
@@ -538,6 +540,30 @@ impl Editor {
         phrase: &str,
     ) -> Result<(), EditorError> {
         self.shared.unlearn_phrase(syllables, phrase)
+    }
+    /// Replace the domain phrase set (for example Rust terms while the user is writing Rust).
+    ///
+    /// Each entry is `(bopomofo, word, weight)` where `bopomofo` is space separated
+    /// (`"ㄙㄨㄛˇ ㄧㄡˇ ㄑㄩㄢˊ"`) and `weight` is 0..=1. Entries that do not parse or whose syllable
+    /// count differs from the word length are skipped. Returns how many were accepted. The set
+    /// lives only in memory: it never touches the user dictionary or the learned history.
+    pub fn set_domain_phrases(&mut self, phrases: &[(String, String, f64)]) -> usize {
+        let mut accepted = Vec::new();
+        for (bopomofo, word, weight) in phrases {
+            let Ok(key) = bopomofo.parse::<SyllableVec>() else {
+                continue;
+            };
+            if key.len() != word.as_bytes().graphemes().count() {
+                continue;
+            }
+            accepted.push((key, word.clone(), *weight));
+        }
+        self.shared.session_dict.set_domain(&accepted);
+        accepted.len()
+    }
+    /// Remove every domain phrase.
+    pub fn clear_domain_phrases(&mut self) {
+        self.shared.session_dict.clear_domain();
     }
     /// All candidates after current page
     pub fn paginated_candidates(&self) -> Result<Vec<String>, EditorError> {

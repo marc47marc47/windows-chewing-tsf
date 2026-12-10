@@ -52,7 +52,8 @@ pub(crate) fn debug_log_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Appends every record to `%APPDATA%\Chewing\logs\chewing_tip_YYYYMMDD.log`, tagged with the host
+/// Appends every record to `%APPDATA%\Chewing\logs\chewing_tip_YYYYMMDD.log` (or `%TEMP%` when that is
+/// not writable, e.g. packaged apps), tagged with the host
 /// process, so a problem seen in one application (a game, ...) can be diagnosed afterwards.
 #[derive(Debug)]
 pub(crate) struct FileLog {
@@ -64,13 +65,20 @@ pub(crate) struct FileLog {
 impl FileLog {
     pub(crate) fn open() -> Option<FileLog> {
         use windows::Win32::System::{LibraryLoader::GetModuleFileNameW, SystemInformation::GetLocalTime};
-        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("Chewing")
-            .join("logs");
-        std::fs::create_dir_all(&dir).ok()?;
         let t = unsafe { GetLocalTime() };
-        let path = dir.join(format!("chewing_tip_{:04}{:02}{:02}.log", t.wYear, t.wMonth, t.wDay));
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let name = format!("chewing_tip_{:04}{:02}{:02}.log", t.wYear, t.wMonth, t.wDay);
+        // Packaged / sandboxed apps (the new Notepad, browsers, ...) cannot write to the real
+        // %APPDATA%; fall back to their own %TEMP% (for a packaged app that is `AC\Temp` in its
+        // package folder) so the log is still produced.
+        let mut dirs = vec![];
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(std::path::PathBuf::from(appdata).join("Chewing").join("logs"));
+        }
+        dirs.push(std::env::temp_dir());
+        let file = dirs.iter().find_map(|dir| {
+            std::fs::create_dir_all(dir).ok()?;
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join(&name)).ok()
+        })?;
         let mut buf = [0u16; 260];
         let len = unsafe { GetModuleFileNameW(None, &mut buf) as usize };
         let exe = String::from_utf16_lossy(&buf[..len.min(buf.len())]);

@@ -93,6 +93,14 @@ impl CompositeDict {
                 res.push((wid, bonus, None));
             }
         }
+        // domain phrases (e.g. Rust terms): raise the history probability to at least the domain value
+        for (wid, prob) in self.inner.session_dict.lookup_domain(syllables) {
+            if let Some(pos) = res.iter().position(|cand| cand.0 == wid) {
+                res[pos].1 = res[pos].1.max(prob);
+            } else {
+                res.push((wid, prob, None));
+            }
+        }
         // user boost
         for (wid, user_pref) in self.inner.user_dict.lookup(syllables, strategy) {
             if let Some(pos) = res.iter().position(|w| w.0 == wid) {

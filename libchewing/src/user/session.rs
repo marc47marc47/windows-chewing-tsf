@@ -34,6 +34,9 @@ struct SessionInner {
     by_syllables: BTreeMap<SyllableVec, Vec<RecencyEntry>>,
     /// oldest-first event log, used for eviction
     by_time: VecDeque<Event>,
+    /// Domain phrases (e.g. Rust terms while the user is writing Rust): syllable key ->
+    /// (word, weight in 0..=1). Fixed bonus, no decay, replaced as a whole by `set_domain`.
+    domain: BTreeMap<SyllableVec, Vec<(WordId, f64)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +59,11 @@ impl SessionHistoryDict {
     pub const HALF_LIFE: Duration = Duration::from_secs(900);
     /// Maximum log10 bonus for the most recent override.
     pub const BONUS_MAX: f64 = 3.0;
+    /// log10 history-unigram probability given to a domain phrase of weight 1. A phrase with
+    /// weight `w` gets `DOMAIN_LOG_PROB + log10(w)`. Typical corpus unigrams sit around -3 to
+    /// -6, so this makes a domain phrase beat common homophones without exceeding the
+    /// [`Self::BONUS_MAX`] a word the user just chose by hand receives.
+    pub const DOMAIN_LOG_PROB: f64 = -1.0;
     /// Damping for single-syllable keys: the candidate set is most ambiguous
     /// there, so a recency override is most likely to be a mistake.
     pub const SINGLE_SYLLABLE_FACTOR: f64 = 0.2;
@@ -74,8 +82,36 @@ impl SessionHistoryDict {
                 half_life: Self::HALF_LIFE,
                 by_syllables: BTreeMap::new(),
                 by_time: VecDeque::new(),
+                domain: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Replace the domain phrase set. `phrases` are `(syllables, word, weight)`; the weight is
+    /// clamped to 0.01..=1 (see [`Self::DOMAIN_LOG_PROB`]). Unlike recency entries the
+    /// probability never decays.
+    pub fn set_domain(&self, phrases: &[(SyllableVec, String, f64)]) {
+        let mut lock = self
+            .inner
+            .write()
+            .expect("Unable to acquire SessionHistoryDict writer lock");
+        lock.domain.clear();
+        for (key, word, weight) in phrases {
+            let wid = lock.string_table.intern(word);
+            let entries = lock.domain.entry(*key).or_default();
+            if !entries.iter().any(|e| e.0 == wid) {
+                entries.push((wid, weight.clamp(0.01, 1.0)));
+            }
+        }
+    }
+
+    /// Remove every domain phrase.
+    pub fn clear_domain(&self) {
+        self.inner
+            .write()
+            .expect("Unable to acquire SessionHistoryDict writer lock")
+            .domain
+            .clear();
     }
 
     /// Clear all session state.
@@ -107,6 +143,24 @@ impl SessionHistoryDict {
         entries.insert(0, RecencyEntry { wid, at: now });
         entries.truncate(Self::MAX_PER_KEY);
         lock.by_time.push_back(Event { at: now, key, wid });
+    }
+
+    /// Returns `(WordId, log10 probability)` for every domain phrase under `syllables`
+    /// (exact key only). The caller raises the word's history probability to at least this.
+    pub(crate) fn lookup_domain(&self, syllables: &[Syllable]) -> Vec<(WordId, f64)> {
+        let lock = self
+            .inner
+            .read()
+            .expect("Unable to acquire SessionHistoryDict reader lock");
+        lock.domain
+            .get(syllables)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(wid, w)| (*wid, Self::DOMAIN_LOG_PROB + w.log10()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Returns `(WordId, log10 bonus)` for every session entry under
@@ -337,5 +391,24 @@ mod tests {
         let entries: usize = lock.by_syllables.values().map(|v| v.len()).sum();
         assert_eq!(entries, 1, "only the fresh override should remain");
         assert_eq!(lock.by_time.len(), 1, "stale events should be evicted");
+    }
+
+    #[test]
+    fn domain_phrases_are_looked_up_by_exact_key_and_can_be_cleared() {
+        let st = StringTable::new();
+        let s = SessionHistoryDict::new(st);
+        let key: SyllableVec = key2().as_slice().try_into().unwrap();
+        s.set_domain(&[(key, "領域詞".to_string(), 1.0), (key, "次要詞".to_string(), 0.1)]);
+
+        let out = s.lookup_domain(&key2());
+        assert_eq!(out.len(), 2);
+        assert!((out[0].1 - SessionHistoryDict::DOMAIN_LOG_PROB).abs() < 1e-9);
+        assert!((out[1].1 - (SessionHistoryDict::DOMAIN_LOG_PROB - 1.0)).abs() < 1e-9);
+        // other keys and the recency lookup are untouched
+        assert!(s.lookup_domain(&key1()).is_empty());
+        assert!(s.lookup(Instant::now(), &key2(), LookupStrategy::Standard).is_empty());
+
+        s.clear_domain();
+        assert!(s.lookup_domain(&key2()).is_empty());
     }
 }

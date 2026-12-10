@@ -170,8 +170,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 /// State of the egui (software rendered) window.
 struct SoftState {
     renderer: RefCell<chewing_ui::candidate::Renderer>,
-    /// last rendered picture and the DPI it was rendered for
-    canvas: RefCell<Option<(chewing_ui::raster::Canvas, f32)>>,
     pos: Cell<(i32, i32)>,
 }
 
@@ -223,7 +221,6 @@ impl View {
                     renderer: RefCell::new(chewing_ui::candidate::Renderer::new(
                         crate::ui::fontmap::system_fonts(),
                     )),
-                    canvas: RefCell::new(None),
                     pos: Cell::new((0, 0)),
                 },
             })
@@ -231,29 +228,25 @@ impl View {
     }
 
     /// Render the model with egui and present it at the remembered position.
-    fn present_soft(&self, model: &Model, force_render: bool) {
+    fn present_soft(&self, model: &Model) {
         let View::Soft { window, state } = self else {
             return;
         };
         let (x, y) = state.pos.get();
-        let dpi = crate::ui::gfx::get_dpi_for_point(POINT { x, y });
-        let mut cached = state.canvas.borrow_mut();
-        if force_render || cached.as_ref().is_none_or(|(_, d)| (*d - dpi).abs() > 0.5) {
-            let canvas = state
-                .renderer
-                .borrow_mut()
-                .render_candidates(&soft_model(model), dpi / 96.0);
-            *cached = Some((canvas, dpi));
-        }
-        if let Some((canvas, _)) = cached.as_ref() {
-            let (px, py) = crate::ui::gfx::clamp_point_to_monitor(
-                x,
-                y,
-                canvas.width as i32,
-                canvas.height as i32,
-            );
-            crate::ui::layered::present(window.hwnd(), &canvas.pixels, canvas.width, canvas.height, px, py);
-        }
+        let dpi = get_dpi_for_point(POINT { x, y });
+        let canvas = state
+            .renderer
+            .borrow_mut()
+            .render_candidates(&soft_model(model), dpi / 96.0);
+        let (px, py) = clamp_point_to_monitor(x, y, canvas.width as i32, canvas.height as i32);
+        crate::ui::layered::present(
+            window.hwnd(),
+            &canvas.pixels,
+            canvas.width,
+            canvas.height,
+            px,
+            py,
+        );
     }
 
     fn rendered(parent: HWND, user_data: Weak<CandidateListInner>) -> Result<View, UiError> {
@@ -747,25 +740,24 @@ impl CandidateList {
         let sel = self.current_sel();
         self.inner.model.borrow().items[sel].clone()
     }
-    pub(crate) fn set_position(&self, x: i32, y: i32) {
-        let view = self.inner.view.borrow();
-        if let View::Soft { state, .. } = &*view {
-            state.pos.set((x, y));
-            view.present_soft(&self.inner.model.borrow(), false);
-            return;
-        }
-        if let Some(window) = view.window() {
-            window.set_position(x, y);
-        }
-    }
     pub(crate) fn show(&self) {
+        self.show_at(None);
+    }
+
+    pub(crate) fn show_at(&self, position: Option<(i32, i32)>) {
         let view = self.inner.view.borrow();
-        if let View::Soft { window, .. } = &*view {
-            view.present_soft(&self.inner.model.borrow(), true);
+        if let View::Soft { window, state } = &*view {
+            if let Some(position) = position {
+                state.pos.set(position);
+            }
+            view.present_soft(&self.inner.model.borrow());
             window.show();
             return;
         }
         if let Some(window) = view.window() {
+            if let Some((x, y)) = position {
+                window.position_before_show(x, y);
+            }
             window.refresh();
             window.show();
         }

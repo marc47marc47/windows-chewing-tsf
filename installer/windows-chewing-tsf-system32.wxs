@@ -24,6 +24,10 @@
                     <File Id="dict.rare_dict.bin" Source="Dictionary\rare_dict.bin" />
                     <File Id="dict.static_words.bin" Source="Dictionary\static_words.bin" />
                     <File Id="dict.static_lm.bin" Source="Dictionary\static_lm.bin" />
+                    <Directory Id="DictionaryDomains" Name="domains">
+                        <File Id="domains.ini" Source="Dictionary\domains\domains.ini" />
+                        <File Id="domains.rust.csv" Source="Dictionary\domains\rust.csv" />
+                    </Directory>
                 </Directory>
                 <Component>
                     <File Id="ChewingPreferences.exe" Source="ChewingPreferences.exe" KeyPath="yes">

@@ -8,15 +8,21 @@ pub(crate) struct Quirk {
     pub skip_imm32_patch: bool,
 }
 
+/// Full path of the running program's executable (the process this DLL is loaded into).
+pub(crate) fn exe_path() -> Option<String> {
+    let mut buffer = [0u16; MAX_PATH as usize];
+    let len = unsafe { GetModuleFileNameW(None, &mut buffer[..]) as usize };
+    if len == 0 {
+        return None;
+    }
+    // NB: the old code overwrote the last character with NUL before converting, so the exe name
+    // never matched (`ends_with(r"\MyAB.exe")` was always false).
+    Some(String::from_utf16_lossy(&buffer[..len.min(buffer.len())]))
+}
+
 impl Quirk {
     pub(crate) fn query() -> Option<Quirk> {
-        let mut buffer = [0u16; MAX_PATH as usize];
-        let len = unsafe { GetModuleFileNameW(None, &mut buffer[..]) as usize };
-        if len == 0 {
-            return None;
-        }
-        buffer[len - 1] = 0;
-        let exe_path = String::from_utf16_lossy(&buffer[..(len as usize)]);
+        let exe_path = exe_path()?;
         if exe_path.ends_with(r"\MyAB.exe") {
             return Some(Quirk {
                 skip_imm32_patch: true,

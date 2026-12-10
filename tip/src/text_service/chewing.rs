@@ -23,6 +23,7 @@ use chewing::input::keysym::{Keysym, SYM_CAPSLOCK, SYM_LEFTSHIFT, SYM_RIGHTSHIFT
 use chewing::input::{KeyState, KeyboardEvent, keycode, keysym};
 use chewing::zhuyin::Syllable;
 use chewing_tip_core::config::{ChewingTsfConfig, Config};
+use chewing_tip_core::domain::Domains;
 use chewing_tip_core::shell::open_url;
 use log::{debug, error, info};
 use scoped_error::impl_context_error;
@@ -49,6 +50,7 @@ use windows_core::{ComObject, ComObjectInner, GUID, HSTRING, Interface};
 use zhconv::{Variant, zhconv};
 
 use super::CommandType;
+use super::app_context::PrecedingText;
 use super::GUID_INPUT_DISPLAY_ATTRIBUTE_1;
 use super::GUID_INPUT_DISPLAY_ATTRIBUTE_2;
 use super::display_attribute::register_display_attribute;
@@ -235,6 +237,41 @@ pub(super) struct ChewingTextService {
     candidate_list: Option<ComObject<CandidateList>>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
     pending_edit: Weak<RefCell<Option<CompositionString>>>,
+    domain: DomainState,
+}
+
+/// Context-dependent phrase packs (see `chewing_tip_core::domain`). Only used when the registry
+/// option `ContextDomains` is on.
+struct DomainState {
+    rules: Domains,
+    exe: String,
+    /// Name of the active rule and its phrases (re-applied whenever the editor is rebuilt).
+    active: Option<String>,
+    phrases: Vec<(String, String, f64)>,
+    /// Result of the last asynchronous read of the text before the cursor.
+    text: Rc<RefCell<Option<String>>>,
+    read_pending: bool,
+    last_read: Option<Instant>,
+}
+
+impl DomainState {
+    /// Do not read the document again more often than this.
+    const REREAD_AFTER: Duration = Duration::from_secs(30);
+
+    fn load() -> DomainState {
+        let rules = chewing_tip_core::shell::program_dir()
+            .map(|dir| Domains::load(&dir.join("Dictionary").join("domains")))
+            .unwrap_or_default();
+        DomainState {
+            rules,
+            exe: crate::quirk::exe_path().unwrap_or_default(),
+            active: None,
+            phrases: vec![],
+            text: Rc::default(),
+            read_pending: false,
+            last_read: None,
+        }
+    }
 }
 
 impl ChewingTextService {
@@ -356,6 +393,7 @@ impl ChewingTextService {
             composition: Default::default(),
             pending_edit: Weak::new(),
             pending_lang_mode_change: Cell::new(false),
+            domain: DomainState::load(),
         };
 
         if let Err(error) = cts.init_openclose(tid) {
@@ -365,8 +403,6 @@ impl ChewingTextService {
         if let Err(error) = cts.init_chewing_context() {
             error!("unable to initialize chewing: {error:#}");
         }
-
-        chewing_tip_core::update::check_for_update();
 
         Ok(cts)
     }
@@ -397,9 +433,93 @@ impl ChewingTextService {
         self.hide_message();
     }
 
-    pub(super) fn on_focus(&mut self) {
+    pub(super) fn on_focus(&mut self, context: Option<ITfContext>) {
         debug!("on_focus");
         self.has_focus = true;
+        if let Some(context) = context {
+            self.refresh_domain(&context, true);
+        }
+    }
+
+    /// Pick the phrase pack for the current program / text before the cursor.
+    ///
+    /// The program name is checked immediately; the text before the cursor is read with an
+    /// asynchronous read-only edit session (never inside the key handler's critical path) and
+    /// picked up by [`Self::poll_domain`] on a later key. Nothing happens unless `ContextDomains`
+    /// is on and a rules file is installed.
+    fn refresh_domain(&mut self, context: &ITfContext, force: bool) {
+        if !self.cfg.chewing_tsf.context_domains || self.domain.rules.is_empty() {
+            return;
+        }
+        if self.domain.read_pending {
+            return;
+        }
+        if !force
+            && self
+                .domain
+                .last_read
+                .is_some_and(|at| at.elapsed() < DomainState::REREAD_AFTER)
+        {
+            return;
+        }
+        self.domain.last_read = Some(Instant::now());
+        debug!(exe = self.domain.exe.as_str(), force; "domain: requesting text before cursor");
+        self.set_domain(None);
+        self.domain.text.replace(None);
+        self.domain.read_pending = true;
+        let session = PrecedingText::new(context.clone(), self.domain.text.clone()).into_object();
+        request_edit_session(
+            context,
+            self.tid,
+            session.as_interface(),
+            TF_ES_ASYNC | TF_ES_READ,
+        );
+    }
+
+    /// Apply the result of the asynchronous read, if it has arrived.
+    fn poll_domain(&mut self) {
+        if !self.domain.read_pending {
+            return;
+        }
+        let Some(text) = self.domain.text.take() else {
+            // not delivered (yet); give up after a few seconds so a later key can ask again
+            if self
+                .domain
+                .last_read
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(5))
+            {
+                self.domain.read_pending = false;
+            }
+            return;
+        };
+        self.domain.read_pending = false;
+        debug!(chars = text.chars().count(); "domain: classifying with text");
+        self.set_domain(Some(&text));
+    }
+
+    /// Classify by program (and by `text` when known) and switch the phrase pack if needed.
+    fn set_domain(&mut self, text: Option<&str>) {
+        let rule = self.domain.rules.classify(&self.domain.exe, text);
+        let name = rule.map(|rule| rule.name.clone());
+        if name == self.domain.active {
+            return;
+        }
+        let phrases = rule
+            .map(|rule| self.domain.rules.phrases(rule))
+            .unwrap_or_default();
+        debug!(from:? = self.domain.active, to:? = name; "domain changed");
+        self.domain.phrases = phrases;
+        self.domain.active = name;
+        self.apply_domain_phrases();
+    }
+
+    fn apply_domain_phrases(&mut self) {
+        if self.domain.phrases.is_empty() {
+            self.chewing_editor.clear_domain_phrases();
+        } else {
+            let accepted = self.chewing_editor.set_domain_phrases(&self.domain.phrases);
+            debug!(accepted, total = self.domain.phrases.len(); "domain phrases applied");
+        }
     }
 
     pub(super) fn on_thread_focus(&mut self) -> Result<()> {
@@ -448,6 +568,12 @@ impl ChewingTextService {
         context: &ITfContext,
         ev: SystemKeyboardEvent,
     ) -> Result<bool> {
+        if self.cfg.chewing_tsf.context_domains {
+            self.poll_domain();
+            if !self.is_composing() {
+                self.refresh_domain(context, false);
+            }
+        }
         // CapsLock can be toggled while we receive no keys (e.g. a game that only hands keys to the IME
         // when its chat box is open), so trust the real key state on every key.
         {
@@ -1339,13 +1465,11 @@ impl ChewingTextService {
                     acrylic_tint: cfg.candidate_acrylic_tint,
                 });
 
-                candidate_list.show();
-
-                if let Ok(rect) = self.get_selection_rect(context) {
-                    candidate_list.set_position(rect.left, rect.bottom);
-                    // HACK set position again to use correct DPI setting
-                    candidate_list.set_position(rect.left, rect.bottom);
-                }
+                let position = self
+                    .get_selection_rect(context)
+                    .ok()
+                    .map(|rect| (rect.left, rect.bottom));
+                candidate_list.show_at(position);
             }
 
             Ok(())
@@ -1603,6 +1727,10 @@ impl ChewingTextService {
             .filter_map(|kb| Keybinding::try_from(kb).ok())
             .collect();
         self.keybindings = keybindings;
+        // the editor was rebuilt: put the active domain phrases back
+        if !self.domain.phrases.is_empty() {
+            self.apply_domain_phrases();
+        }
         Ok(())
     }
 

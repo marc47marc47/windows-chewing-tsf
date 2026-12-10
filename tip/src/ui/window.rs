@@ -104,6 +104,14 @@ impl Window {
     }
 
     pub(crate) fn set_position(&self, x: c_int, y: c_int) {
+        self.position(x, y, SWP_SHOWWINDOW);
+    }
+
+    pub(crate) fn position_before_show(&self, x: c_int, y: c_int) {
+        self.position(x, y, SET_WINDOW_POS_FLAGS::default());
+    }
+
+    fn position(&self, x: c_int, y: c_int, flags: SET_WINDOW_POS_FLAGS) {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd(),
@@ -112,7 +120,7 @@ impl Window {
                 y,
                 0,
                 0,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                flags | SWP_NOACTIVATE,
             );
         }
     }

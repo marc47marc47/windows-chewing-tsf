@@ -27,6 +27,7 @@ use self::chewing::ChewingTextService;
 use self::display_attribute::{EnumTfDisplayAttributeInfo, get_display_attribute_info};
 use self::key_event::SystemKeyboardEvent;
 
+mod app_context;
 mod chewing;
 mod display_attribute;
 mod edit_session;
@@ -223,6 +224,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         // TSF manager might not be able to initialize again.
         if let Err(error) = res {
             error!("{}", error.report());
+        } else {
+            crate::com::schedule_update_check();
         }
         Ok(())
     }
@@ -312,7 +315,10 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .and_then(|doc_mgr| unsafe { doc_mgr.GetTop().ok() });
             ts.on_kill_focus(prevcontext);
         } else {
-            ts.on_focus();
+            let context = pdimfocus
+                .as_ref()
+                .and_then(|doc_mgr| unsafe { doc_mgr.GetTop().ok() });
+            ts.on_focus(context);
         }
         Ok(())
     }

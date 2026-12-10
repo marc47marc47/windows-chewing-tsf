@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut trace = false;
     let mut new_words = false;
     let mut auto_move = false;
+    let mut domain: Option<String> = None;
     let mut keys = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -94,6 +95,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--trace" => trace = true,
             "--auto-new-words" => new_words = true,
             "--advance" => auto_move = true,
+            "--domain" => {
+                i += 1;
+                domain = Some(args[i].clone());
+            }
             "--engine" => {
                 i += 1;
                 engine = Some(args[i].clone());
@@ -122,6 +127,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             .static_lm(StaticLm::open(dir.join("static_lm.bin"), LoadMode::Lazy)?)
             .build()
     };
+    if let Some(path) = &domain {
+        let phrases = chewing::editor::parse_domain_phrases(&std::fs::read_to_string(path)?);
+        let n = editor.set_domain_phrases(&phrases);
+        eprintln!("domain phrases: {n}/{} accepted from {path}", phrases.len());
+    }
     editor.set_editor_options(|o| {
         o.space_is_select_key = space_select;
         o.cycle_first_n_selects = cycle_n;

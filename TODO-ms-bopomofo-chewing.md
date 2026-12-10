@@ -427,3 +427,14 @@
 - 從舊版面升級：tsfreg -L 於升級時清除 Program Files 底下舊的版本資料夾與 chewing_tip.dll（只有存在版本資料夾時才動手；被載入的檔案略過）。
 - MSI 內設定 MSIRESTARTMANAGERCONTROL=Disable、REBOOT=ReallySuppress：安裝不會關閉或重啟其他程式。
 - 待實機驗證：1131→1132 升級不需重開機；解除安裝乾淨；WoW 內 CapsLock 切中英；Alt+Tab 後仍保持中文。
+
+## 2026-11-23 依程式／游標前文切換領域詞（例如寫 Rust 時優先 Rust 詞）
+- 作法：libchewing 的 `SessionHistoryDict` 新增「領域詞層」（`set_domain`／`lookup_domain`，不衰減，詞的歷史單字機率至少拉到 `DOMAIN_LOG_PROB(-1.0)+log10(權重)`，
+  比使用者剛手動選的字（+3.0）弱，所以使用者的選擇仍優先）；`Editor::set_domain_phrases`／`clear_domain_phrases`；`parse_domain_phrases` 解析 `詞,注音,權重`。
+  只存在記憶體，不碰 user_dict.csv 與歷史。重點修正：session 的加分原本加在 -inf 上（詞沒有歷史就無效），所以領域詞改成「取最大值」。
+- 規則：`Dictionary\domains\domains.ini`（exe 清單、關鍵字、門檻、詞庫檔）＋`rust.csv`（30 個 Rust 詞）；`chewing_tip_core::domain` 解析與分類（單元測試）。
+- TIP：`tip/src/text_service/app_context.rs` 以非同步唯讀編輯工作階段讀游標前 200 字（密碼欄位 IS_PASSWORD 略過、文字只比對關鍵字不記錄不儲存）；
+  取得焦點時讀一次，之後開始組字且距上次 30 秒以上才再讀；按鍵時只取結果。**預設關閉**，登錄值 `HKCU\Software\ChewingTextService\ContextDomains=1` 才啟用。
+- 離線驗證（`libchewing/examples/key_replay.rs --domain`＋`tmp/domain_cmp.py`）：30 個詞中 27 個本來就對，泛型（犯行→泛型）、巨集（聚集→巨集）、函式（韓式→函式）靠領域詞修正，30/30 正確。
+- 順手修正：`quirk::exe_path()` 原本把路徑最後一個字元改成 NUL，所以 `MyAB.exe` 的例外從來沒生效；現在會正確比對。
+- 待實機驗證：記事本貼 Rust 程式後的候選、VS Code／終端機讀不到前文時退回 exe 規則、WoW 不受影響。

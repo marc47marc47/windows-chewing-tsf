@@ -71,6 +71,9 @@ pub struct ChewingTsfConfig {
     pub ui_backend: u32,
     /// Opacity (percent) of the colour laid over the blurred backdrop; registry value `CandidateAcrylicTint`.
     pub candidate_acrylic_tint: u32,
+    /// Switch to a domain phrase pack (e.g. Rust terms) when the application or the text before
+    /// the cursor matches a rule in `Dictionary\domains`. Opt-in; registry value `ContextDomains`.
+    pub context_domains: bool,
     pub show_cand_with_space_key: bool,
     pub cycle_first_n_selects: i32,
     pub advance_after_selection: bool,
@@ -128,6 +131,7 @@ impl Default for ChewingTsfConfig {
             candidate_acrylic: 0,
             ui_backend: 0,
             candidate_acrylic_tint: 40,
+            context_domains: false,
             show_cand_with_space_key: false,
             cycle_first_n_selects: 0,
             advance_after_selection: true,
@@ -317,6 +321,9 @@ impl Config {
             if let Ok(value) = reg_get_bool(&key, "SortCandidatesByFrequency") {
                 cfg.sort_candidates_by_frequency = value;
             }
+            if let Ok(value) = reg_get_bool(&key, "ContextDomains") {
+                cfg.context_domains = value;
+            }
             if let Ok(value) = key.get_u32("UiBackend") {
                 cfg.ui_backend = value;
             }
@@ -484,6 +491,7 @@ impl Config {
             "SortCandidatesByFrequency",
             chewing_tsf.sort_candidates_by_frequency,
         );
+        let _ = reg_set_bool(&key, "ContextDomains", chewing_tsf.context_domains);
         let _ = key.set_u32("UiBackend", chewing_tsf.ui_backend);
         let _ = key.set_u32("CandidateAcrylic", chewing_tsf.candidate_acrylic);
         let _ = key.set_u32("CandidateAcrylicTint", chewing_tsf.candidate_acrylic_tint);
@@ -758,6 +766,11 @@ impl_context_error!(pub ConfigError);
 #[cfg(test)]
 mod test {
     use crate::config::{ChewingTsfConfig, KeybindValue};
+
+    #[test]
+    fn context_domains_is_opt_in() {
+        assert!(!ChewingTsfConfig::default().context_domains);
+    }
 
     #[test]
     fn egui_backend_is_opt_in() {
