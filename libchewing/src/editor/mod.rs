@@ -8,8 +8,9 @@ use std::{
     hash::{BuildHasher, Hasher, RandomState},
     io::{BufReader, BufWriter},
     ops::Deref,
-    path::PathBuf,
-    time::Instant,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::{Instant, SystemTime},
 };
 
 use bstr::ByteSlice;
@@ -100,6 +101,12 @@ pub struct EditorOptions {
     pub auto_wrap_cursor: bool,
     /// Order candidate lists like Microsoft Bopomofo's fixed (legacy) order. Needs `set_legacy_order` for ordinals.
     pub ms_legacy_candidate_order: bool,
+    /// Do not write the user files from inside the key handler after every learned word.
+    ///
+    /// When set, the host is expected to call [`Editor::flush_if_dirty`] at a convenient
+    /// moment (losing focus, shutting down). As a safety net the editor still writes once
+    /// [`Editor::DEFERRED_FLUSH_LIMIT`] changes have piled up.
+    pub defer_flush: bool,
 }
 
 impl Default for EditorOptions {
@@ -125,7 +132,77 @@ impl Default for EditorOptions {
             auto_snapshot_selections: false,
             auto_wrap_cursor: false,
             ms_legacy_candidate_order: false,
+            defer_flush: false,
         }
+    }
+}
+
+/// Modification time and size of a file, used to notice that it changed on disk.
+type FileStamp = Option<(SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What the user files looked like when this editor last read or wrote them.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct UserFileStamps {
+    user_dict: FileStamp,
+    hist_dict: FileStamp,
+}
+
+impl UserFileStamps {
+    fn read(user_datadir: &Path) -> UserFileStamps {
+        UserFileStamps {
+            user_dict: file_stamp(&user_datadir.join("user_dict.csv")),
+            hist_dict: file_stamp(&user_datadir.join("history_dict.bin")),
+        }
+    }
+}
+
+/// The large read-only dictionaries. One copy is shared by every editor of the process that
+/// was opened from the same, unchanged files.
+#[derive(Debug)]
+struct StaticData {
+    static_dict: StaticDict,
+    rare_dict: StaticDict,
+    /// Never interned into: editors take [`StringTable::share_static`] of it.
+    string_table: StringTable,
+    lm: StaticLm,
+}
+
+type StaticDataKey = [(PathBuf, FileStamp); 4];
+
+impl StaticData {
+    /// Returns the dictionaries for `paths` (static dict, rare dict, words, language model),
+    /// reusing the copy another live editor already loaded when the files are unchanged.
+    fn load_shared(paths: [&Path; 4]) -> Result<Arc<StaticData>, NewEditorError> {
+        static CACHE: Mutex<Option<(StaticDataKey, Weak<StaticData>)>> = Mutex::new(None);
+
+        let key: StaticDataKey = paths.map(|p| (p.to_path_buf(), file_stamp(p)));
+        let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_key, weak)) = cache.as_ref()
+            && *cached_key == key
+            && let Some(data) = weak.upgrade()
+        {
+            debug!("Reuse static dictionaries already loaded in this process");
+            return Ok(data);
+        }
+        let data: Arc<StaticData> = expect_error::<_, NewEditorError>("Failed to load static dictionaries", || {
+            Ok(Arc::new(StaticData {
+                static_dict: StaticDict::open(paths[0])?,
+                rare_dict: StaticDict::open(paths[1])?,
+                string_table: StringTable::open_bin(paths[2])?,
+                lm: StaticLm::from_reader(
+                    BufReader::new(File::open(paths[3])?),
+                    // Eager mode decodes every column up front and needs far more memory
+                    LoadMode::Lazy,
+                )?,
+            }))
+        })?;
+        *cache = Some((key, Arc::downgrade(&data)));
+        Ok(data)
     }
 }
 
@@ -182,8 +259,10 @@ pub(crate) struct SharedState {
     // static_words_path: PathBuf,
     // static_dict_path: PathBuf,
     user_datadir: Option<PathBuf>,
-    // static_words: StringTable,
-    // static_dict: StaticDict,
+    /// State of the user files at the last read or write, see `reload_user_data_if_changed`.
+    user_stamps: Mutex<UserFileStamps>,
+    /// Keeps the process-wide shared dictionaries alive, see [`StaticData::load_shared`].
+    static_data: Option<Arc<StaticData>>,
     com: CompositionEditor,
     syl: Box<dyn SyllableEditor>,
     conv: Box<dyn ConversionEngine>,
@@ -232,15 +311,17 @@ impl Editor {
                 .find_file("static_lm.bin")
                 .ok_or("Failed to find static_lm.bin file")?;
 
-            let static_dict = StaticDict::open(&static_dict_path)?;
-            let rare_dict = StaticDict::open(&rare_dict_path)?;
-            let string_table = StringTable::open_bin(&static_words_path)?;
-
-            let lm = StaticLm::from_reader(
-                BufReader::new(File::open(&static_lm_path)?),
-                // Lazy mode is too slow for now
-                LoadMode::Lazy,
-            )?;
+            let static_data = StaticData::load_shared([
+                &static_dict_path,
+                &rare_dict_path,
+                &static_words_path,
+                &static_lm_path,
+            ])?;
+            let static_dict = static_data.static_dict.clone();
+            let rare_dict = static_data.rare_dict.clone();
+            // user words are interned per editor, the static strings are shared
+            let string_table = static_data.string_table.share_static();
+            let lm = static_data.lm.clone();
 
             if let Some(up) = sp.user_datadir() {
                 if should_migrate_from_v3(up) {
@@ -349,6 +430,10 @@ impl Editor {
                 sym_sel,
             );
             let mut editor = editor;
+            editor.shared.static_data = Some(static_data);
+            if let Some(ud) = &editor.shared.user_datadir {
+                editor.shared.set_user_stamps(UserFileStamps::read(ud));
+            }
             // Optional Microsoft legacy-order ordinal table (see legacy_order module); absence is fine.
             if let Some(path) = sp.find_file("ms_char_order.tsv") {
                 match File::open(&path)
@@ -377,6 +462,8 @@ impl Editor {
         Editor {
             shared: SharedState {
                 user_datadir,
+                user_stamps: Mutex::new(UserFileStamps::default()),
+                static_data: None,
                 com: CompositionEditor::default(),
                 syl: Box::new(Standard::new()),
                 conv,
@@ -457,7 +544,7 @@ impl Editor {
     }
     /// Install the Microsoft legacy-order ordinal table (optional; see `legacy_order` module).
     pub fn set_legacy_order(&mut self, table: legacy_order::LegacyOrder) {
-        self.shared.legacy_order = Some(std::sync::Arc::new(table));
+        self.shared.legacy_order = Some(Arc::new(table));
     }
     pub fn clear_syllable_editor(&mut self) {
         self.shared.syl.clear();
@@ -875,7 +962,83 @@ impl Editor {
                 let _ = fs::remove_file(&temp_path);
                 return;
             };
+            // what is on disk now is what we hold in memory
+            self.shared.set_user_stamps(UserFileStamps::read(&ud));
         }
+    }
+    /// Number of unsaved changes after which [`EditorOptions::defer_flush`] writes anyway.
+    pub const DEFERRED_FLUSH_LIMIT: u16 = 64;
+
+    /// Writes the user files when something was learned since the last write.
+    ///
+    /// Returns true when a write was attempted. Meant for hosts that set
+    /// [`EditorOptions::defer_flush`].
+    pub fn flush_if_dirty(&mut self) -> bool {
+        if self.shared.dirty_level == 0 {
+            return false;
+        }
+        self.flush();
+        self.shared.dirty_level = 0;
+        true
+    }
+    /// Returns true when there are learned changes that were not written yet.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.shared.dirty_level > 0
+    }
+    /// Re-reads the user dictionary and the history when another process changed the files.
+    ///
+    /// This replaces rebuilding the whole editor just to see what other applications
+    /// learned: only the two small user files are read, and only when their modification
+    /// time or size differ from what this editor last read or wrote. Nothing happens while
+    /// text is being composed or while this editor has unsaved changes of its own (the next
+    /// flush then wins for the history; the user dictionary is merged on flush).
+    ///
+    /// Returns true when at least one file was re-read.
+    pub fn reload_user_data_if_changed(&mut self) -> bool {
+        let Some(ud) = self.shared.user_datadir.clone() else {
+            return false;
+        };
+        if !self.shared.com.is_empty() || !self.shared.syl.is_empty() || self.is_selecting() {
+            return false;
+        }
+        if self.shared.dirty_level > 0 {
+            return false;
+        }
+        let known = self.shared.user_stamps();
+        let now = UserFileStamps::read(&ud);
+        if now == known {
+            return false;
+        }
+        let mut reloaded = false;
+        let mut seen = known;
+        if now.user_dict != known.user_dict {
+            // No lock: writers replace the file with a rename, so a reader sees either the
+            // old or the new content, and waiting for a lock here would stall a focus change.
+            match UserDict::open(ud.join("user_dict.csv"), self.shared.string_table.clone()) {
+                Ok(on_disk) => {
+                    self.shared.user_dict.replace_with(on_disk);
+                    seen.user_dict = now.user_dict;
+                    reloaded = true;
+                }
+                Err(err) => warn!("Unable to reload user dict: {}", err.report()),
+            }
+        }
+        if now.hist_dict != known.hist_dict {
+            match HistoryDict::open(ud.join("history_dict.bin"), self.shared.string_table.clone()) {
+                Ok(on_disk) => {
+                    if self.shared.hist_dict.replace_with(on_disk) {
+                        seen.hist_dict = now.hist_dict;
+                        reloaded = true;
+                    }
+                }
+                Err(err) => warn!("Unable to reload history dict: {}", err.report()),
+            }
+        }
+        self.shared.set_user_stamps(seen);
+        if reloaded {
+            debug!("Reloaded user data changed by another process");
+        }
+        reloaded
     }
     pub fn set_keybindings(&mut self, keybindings: Vec<Keybinding>) {
         self.shared.keybindings = keybindings;
@@ -927,7 +1090,28 @@ impl Drop for FileLock {
     }
 }
 
+impl Drop for Editor {
+    fn drop(&mut self) {
+        // a host that defers flushing must not lose what was learned when it goes away
+        if self.shared.options.defer_flush && self.shared.dirty_level > 0 {
+            self.flush();
+        }
+    }
+}
+
 impl SharedState {
+    fn user_stamps(&self) -> UserFileStamps {
+        *self
+            .user_stamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    fn set_user_stamps(&self, stamps: UserFileStamps) {
+        *self
+            .user_stamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stamps;
+    }
     fn clear(&mut self) {
         self.last_key_behavior = EditorKeyBehavior::Absorb;
         self.com.clear();
@@ -1289,8 +1473,14 @@ impl BasicEditor for Editor {
         }
         debug!("last_key_behavior = {:?}", self.shared.last_key_behavior);
         debug!("comp: {:?}", &self.shared.com);
-        const DIRTY_THRESHOLD: u16 = 0;
-        if self.shared.dirty_level > DIRTY_THRESHOLD {
+        // Writing the user files is slow (lock, re-read, two file replacements). A host that
+        // defers it calls `flush_if_dirty` outside the key handler instead.
+        let dirty_threshold = if self.shared.options.defer_flush {
+            Self::DEFERRED_FLUSH_LIMIT - 1
+        } else {
+            0
+        };
+        if self.shared.dirty_level > dirty_threshold {
             let _ = self.flush();
             self.shared.dirty_level = 0;
         }
@@ -3182,5 +3372,190 @@ mod tests {
         ];
 
         assert!(editor.learn_phrase(&syllables, IVS_CE).is_ok());
+    }
+
+    /// An editor that keeps its user files in `dir`, with one unsaved learned phrase.
+    fn editor_with_unsaved_change(dir: &std::path::Path, defer_flush: bool) -> super::Editor {
+        let mut editor = EditorBuilder::new().build();
+        editor.shared.user_datadir = Some(dir.to_path_buf());
+        editor.set_editor_options(|opt| opt.defer_flush = defer_flush);
+        let syllables = [
+            syl![bpmf::C, bpmf::E, bpmf::TONE4],
+            syl![bpmf::SH, bpmf::TONE4],
+        ];
+        // the first call adds the phrase, the second one counts as a use of it
+        editor.learn_phrase(&syllables, "\u{6E2C}\u{8A66}").unwrap();
+        editor.learn_phrase(&syllables, "\u{6E2C}\u{8A66}").unwrap();
+        assert!(editor.has_unsaved_changes());
+        editor
+    }
+
+    #[test]
+    fn flush_happens_in_key_handler_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor_with_unsaved_change(dir.path(), false);
+
+        editor.process_keyevent(map_ascii(&QWERTY_MAP, b'h'));
+
+        assert!(!editor.has_unsaved_changes());
+        assert!(dir.path().join("user_dict.csv").exists());
+        assert!(dir.path().join("history_dict.bin").exists());
+    }
+
+    #[test]
+    fn deferred_flush_waits_for_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor_with_unsaved_change(dir.path(), true);
+
+        editor.process_keyevent(map_ascii(&QWERTY_MAP, b'h'));
+
+        assert!(editor.has_unsaved_changes(), "nothing is written by the key");
+        assert!(!dir.path().join("user_dict.csv").exists());
+
+        assert!(editor.flush_if_dirty());
+        assert!(!editor.has_unsaved_changes());
+        assert!(dir.path().join("user_dict.csv").exists());
+        assert!(dir.path().join("history_dict.bin").exists());
+        assert!(!editor.flush_if_dirty(), "nothing left to write");
+    }
+
+    #[test]
+    fn deferred_flush_is_forced_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor_with_unsaved_change(dir.path(), true);
+        editor.shared.dirty_level = super::Editor::DEFERRED_FLUSH_LIMIT;
+
+        editor.process_keyevent(map_ascii(&QWERTY_MAP, b'h'));
+
+        assert!(!editor.has_unsaved_changes());
+        assert!(dir.path().join("user_dict.csv").exists());
+    }
+
+    #[test]
+    fn deferred_flush_is_not_lost_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = editor_with_unsaved_change(dir.path(), true);
+
+        drop(editor);
+
+        assert!(dir.path().join("user_dict.csv").exists());
+        assert!(dir.path().join("history_dict.bin").exists());
+    }
+
+    #[test]
+    fn reload_user_data_written_by_another_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let syllables = [
+            syl![bpmf::C, bpmf::E, bpmf::TONE4],
+            syl![bpmf::SH, bpmf::TONE4],
+        ];
+        let mut reader = EditorBuilder::new().build();
+        reader.shared.user_datadir = Some(dir.path().to_path_buf());
+        assert!(!reader.reload_user_data_if_changed(), "no files yet");
+
+        let mut writer = editor_with_unsaved_change(dir.path(), true);
+        assert!(writer.flush_if_dirty());
+        assert!(
+            !writer.reload_user_data_if_changed(),
+            "an editor does not reload what it wrote itself"
+        );
+
+        assert!(reader.reload_user_data_if_changed());
+        let learned = reader
+            .user_dict()
+            .lookup(&syllables, LookupStrategy::Standard);
+        assert_eq!(
+            vec!["\u{6E2C}\u{8A66}".to_string()],
+            learned
+                .iter()
+                .map(|it| reader.shared.string_table.get_text(it.0).unwrap())
+                .collect::<Vec<_>>()
+        );
+        let seen_in_history = reader
+            .shared
+            .hist_dict
+            .unigram(&syllables, LookupStrategy::Standard);
+        assert_eq!(
+            1,
+            seen_in_history.len(),
+            "the history of the other editor is visible too"
+        );
+        assert!(!reader.reload_user_data_if_changed(), "unchanged since");
+    }
+
+    #[test]
+    fn reload_user_data_never_interrupts_composing_or_unsaved_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = editor_with_unsaved_change(dir.path(), true);
+        assert!(writer.flush_if_dirty());
+
+        // composing: a syllable is being entered
+        let mut composing = EditorBuilder::new().build();
+        composing.shared.user_datadir = Some(dir.path().to_path_buf());
+        composing.process_keyevent(map_ascii(&QWERTY_MAP, b'h'));
+        assert!(composing.entering_syllable());
+        assert!(!composing.reload_user_data_if_changed());
+
+        // unsaved changes of its own
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut dirty = editor_with_unsaved_change(other_dir.path(), true);
+        dirty.shared.user_datadir = Some(dir.path().to_path_buf());
+        assert!(!dirty.reload_user_data_if_changed());
+        assert!(dirty.has_unsaved_changes());
+    }
+
+    #[test]
+    fn static_dictionaries_are_shared_between_editors() {
+        use crate::lm::StaticLmCompiler;
+        use std::fs::File;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut words = StringTableBuilder::new();
+        words.insert("\u{6E2C}");
+        let mut dict = StaticDictBuilder::new();
+        dict.insert(&[syl![bpmf::C, bpmf::E, bpmf::TONE4]], 0.into());
+        let mut lm = StaticLmCompiler::new();
+        lm.reserve_unigrams(1);
+        lm.insert_unigram(0.into(), -2.0);
+
+        let paths = [
+            dir.path().join("static_dict.bin"),
+            dir.path().join("rare_dict.bin"),
+            dir.path().join("static_words.bin"),
+            dir.path().join("static_lm.bin"),
+        ];
+        dict.to_writer(File::create(&paths[0]).unwrap()).unwrap();
+        StaticDictBuilder::new()
+            .to_writer(File::create(&paths[1]).unwrap())
+            .unwrap();
+        words.to_writer(File::create(&paths[2]).unwrap()).unwrap();
+        lm.to_writer(File::create(&paths[3]).unwrap()).unwrap();
+        let refs = || [&*paths[0], &*paths[1], &*paths[2], &*paths[3]];
+
+        let first = super::StaticData::load_shared(refs()).unwrap();
+        let second = super::StaticData::load_shared(refs()).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second editor reuses the loaded copy"
+        );
+
+        // each editor still interns its own user words
+        let a = first.string_table.share_static();
+        let b = second.string_table.share_static();
+        assert!(a.shares_static_with(&b));
+        let wid = a.intern("user word");
+        assert_eq!(Some("user word".to_string()), a.get_text(wid));
+        assert_eq!(None, b.get_text(wid));
+        assert_eq!(None, first.string_table.get_text(wid));
+        assert_eq!(Some("\u{6E2C}".to_string()), b.get_text(0.into()));
+
+        // a changed file is never served from the cache
+        let mut bigger = StringTableBuilder::new();
+        bigger.insert("\u{6E2C}");
+        bigger.insert("\u{8A66}");
+        bigger.to_writer(File::create(&paths[2]).unwrap()).unwrap();
+        let third = super::StaticData::load_shared(refs()).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
+        assert_eq!(2, third.string_table.len());
     }
 }

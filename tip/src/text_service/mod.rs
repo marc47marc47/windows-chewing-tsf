@@ -352,7 +352,15 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         Ok(())
     }
     fn OnKillThreadFocus(&self) -> Result<()> {
+        let _fp = FpGuard::enter();
         debug!("on_kill_thread_focus");
+        // Never fail (or panic on a nested call) just because learned phrases could not be
+        // written now; they are written at the next opportunity.
+        if let Ok(mut borrowed_ts) = self.inner.try_borrow_mut()
+            && let Some(ts) = borrowed_ts.as_mut()
+        {
+            ts.on_kill_thread_focus();
+        }
         Ok(())
     }
 }

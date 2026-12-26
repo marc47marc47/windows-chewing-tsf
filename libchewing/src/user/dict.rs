@@ -152,6 +152,28 @@ impl UserDict {
             Ok(())
         })
     }
+    /// Replaces the content of this dictionary with the content of `other`.
+    ///
+    /// Every clone of this dictionary sees the new content. `other` must have been read with
+    /// the same [`StringTable`] so that its word ids stay meaningful. Used to pick up changes
+    /// another process wrote to the shared user data file without rebuilding the editor.
+    pub fn replace_with(&self, other: UserDict) {
+        let records = match Arc::try_unwrap(other.inner) {
+            Ok(lock) => lock
+                .into_inner()
+                .expect("Unable to take UserDict content")
+                .records,
+            Err(shared) => shared
+                .read()
+                .expect("Unable to acquire UserDict reader lock")
+                .records
+                .clone(),
+        };
+        self.inner
+            .write()
+            .expect("Unable to acquire UserDict writer lock")
+            .records = records;
+    }
     /// Adds every (reading, word) found in `other` that this dictionary does not have yet.
     ///
     /// Used before saving so that phrases learned by another process sharing the same user

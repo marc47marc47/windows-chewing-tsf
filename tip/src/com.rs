@@ -35,6 +35,11 @@ pub(crate) fn schedule_update_check() {
 
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static MODULE_PINNED: OnceLock<bool> = OnceLock::new();
+    // Called for every activation in every application: do not even start a thread when the
+    // last check is recent.
+    if !chewing_tip_core::update::update_check_due() {
+        return;
+    }
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }

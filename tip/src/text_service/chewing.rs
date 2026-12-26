@@ -229,6 +229,8 @@ pub(super) struct ChewingTextService {
     output_simp_chinese: bool,
     shift_key_state: ShiftKeyState,
     cfg: Config,
+    /// When the registry settings were last compared with `cfg`.
+    cfg_checked_at: Instant,
     kbtype: KeyboardLayoutCompat,
     keymap: KeymapOp,
     keybindings: Vec<Keybinding>,
@@ -245,7 +247,7 @@ pub(super) struct ChewingTextService {
 struct DomainState {
     rules: Domains,
     exe: String,
-    /// Name of the active rule and its phrases (re-applied whenever the editor is rebuilt).
+    /// Name of the active rule and its phrases.
     active: Option<String>,
     phrases: Vec<(String, String, f64)>,
     /// Result of the last asynchronous read of the text before the cursor.
@@ -364,8 +366,10 @@ impl ChewingTextService {
         });
         cfg.grant_sandbox_access();
 
-        // Initialize a temp editor, this will be replaced in init_chewing_context.
-        let editor = Editor::chewing(dictionary_dir(), None)?;
+        // The dictionaries are loaded here, once. Later config changes are applied in place.
+        let editor = Self::new_editor(&cfg.chewing_tsf)?;
+        let kbtype = KeyboardLayoutCompat::try_from(cfg.chewing_tsf.keyboard_layout as u8)
+            .unwrap_or(KeyboardLayoutCompat::Default);
 
         let mut cts = ChewingTextService {
             thread_mgr,
@@ -380,7 +384,8 @@ impl ChewingTextService {
             output_simp_chinese: Default::default(),
             shift_key_state: ShiftKeyState::Up,
             cfg,
-            kbtype: KeyboardLayoutCompat::Default,
+            cfg_checked_at: Instant::now(),
+            kbtype,
             keymap: KeymapOp::None,
             keybindings: vec![],
             chewing_editor: editor,
@@ -408,6 +413,7 @@ impl ChewingTextService {
     }
 
     pub(super) fn deactivate(mut self) -> ITfThreadMgr {
+        self.flush_user_data();
         if let Ok(lang_bar_item_mgr) = self.thread_mgr.cast::<ITfLangBarItemMgr>() {
             for button in self.lang_bar_buttons.drain(0..) {
                 if let Err(error) = unsafe { lang_bar_item_mgr.RemoveItem(&button) } {
@@ -431,6 +437,21 @@ impl ChewingTextService {
         }
         self.hide_candidates();
         self.hide_message();
+        self.flush_user_data();
+    }
+
+    pub(super) fn on_kill_thread_focus(&mut self) {
+        self.flush_user_data();
+    }
+
+    /// Writes the user dictionary and history if something was learned since the last write.
+    ///
+    /// The editor is told to defer this (see `new_editor`) so that no file is written inside
+    /// the key handler; losing focus is where other applications expect to find the result.
+    fn flush_user_data(&mut self) {
+        if self.chewing_editor.flush_if_dirty() {
+            debug!("user data written");
+        }
     }
 
     pub(super) fn on_focus(&mut self, context: Option<ITfContext>) {
@@ -528,8 +549,24 @@ impl ChewingTextService {
             self.lang_mode.set(before.with_openclose(open));
             debug!(open, before:? = before, after:? = self.lang_mode.get(); "thread focus: resync open/close");
         }
-        let _ = self.cfg.reload_if_needed();
-        self.apply_runtime_config()?;
+        // Settings may have been changed while another application had the focus.
+        self.cfg_checked_at = Instant::now();
+        match self.cfg.reload_if_needed() {
+            Ok(true) => self.apply_runtime_config()?,
+            Ok(false) => {}
+            Err(error) => debug!("unable to reload config: {error:#}"),
+        }
+        // `pending_edit` is alive while an edit session that will show the buffer is queued.
+        if !self.is_composing() && self.pending_edit.upgrade().is_none() {
+            // Any composition was ended when the focus was lost and its text stays in the
+            // document; forget it here too so that it is not inserted a second time.
+            self.chewing_editor.clear();
+            // Pick up what other applications learned meanwhile (two small files, and only
+            // when they changed) instead of loading all dictionaries again.
+            if self.chewing_editor.reload_user_data_if_changed() {
+                debug!("user data reloaded");
+            }
+        }
         self.sync_lang_mode(true)?;
         Ok(())
     }
@@ -1444,7 +1481,7 @@ impl ChewingTextService {
                     return Ok(());
                 }
                 items.truncate(n);
-                info!("candidate window: glass={}", cfg.candidate_acrylic);
+                debug!("candidate window: glass={}", cfg.candidate_acrylic);
                 candidate_list.set_model(Model {
                     items,
                     selkeys: sel_keys.chars().take(n).map(|k| k as u16).collect(),
@@ -1638,9 +1675,24 @@ impl ChewingTextService {
         Ok(())
     }
 
-    fn build_editor_from_cfg(cfg: &ChewingTsfConfig) -> Result<Editor> {
-        // Recreate editor to load latest user files
+    /// Creates the editor. Loading the dictionaries is by far the most expensive thing this
+    /// service does, so it happens only here; see `apply_editor_options` for config changes.
+    fn new_editor(cfg: &ChewingTsfConfig) -> Result<Editor> {
         let mut editor = Editor::chewing(dictionary_dir(), None)?;
+        editor.set_editor_options(|opt| {
+            opt.auto_commit_threshold = 50;
+            // user files are written when the focus is lost, not inside the key handler
+            opt.defer_flush = true;
+        });
+        Self::apply_editor_options(&mut editor, cfg);
+        let kbtype = KeyboardLayoutCompat::try_from(cfg.keyboard_layout as u8)
+            .unwrap_or(KeyboardLayoutCompat::Default);
+        editor.set_syllable_editor(syl_editor_from_kbtype(kbtype));
+        Ok(editor)
+    }
+
+    /// Applies the user's settings to a live editor without disturbing what is being typed.
+    fn apply_editor_options(editor: &mut Editor, cfg: &ChewingTsfConfig) {
         editor.set_editor_options(|opt| {
             opt.easy_symbol_input = cfg.easy_symbols_with_shift || cfg.easy_symbols_with_shift_ctrl;
             // NB: Historically the config was inverted
@@ -1668,18 +1720,26 @@ impl ChewingTextService {
                 _ => ConversionEngineKind::ChewingEngine,
             };
         });
-        let kbtype = KeyboardLayoutCompat::try_from(cfg.keyboard_layout as u8)
-            .unwrap_or(KeyboardLayoutCompat::Default);
-        editor.set_syllable_editor(syl_editor_from_kbtype(kbtype));
-        Ok(editor)
     }
 
+    /// Called for every key. Reading the whole configuration from the registry is too slow
+    /// for that, so it is compared at most once per [`Self::CONFIG_RECHECK`]; regaining the
+    /// thread focus (see `on_thread_focus`) always compares.
     fn apply_config_if_changed(&mut self) -> Result<()> {
+        if self.cfg_checked_at.elapsed() < Self::CONFIG_RECHECK {
+            return Ok(());
+        }
+        self.cfg_checked_at = Instant::now();
         if self.cfg.reload_if_needed()? {
             self.apply_runtime_config()?;
         }
+        if !self.is_composing() && self.chewing_editor.reload_user_data_if_changed() {
+            debug!("user data reloaded");
+        }
         Ok(())
     }
+
+    const CONFIG_RECHECK: Duration = Duration::from_secs(1);
 
     /// Initializes the config to the user default
     fn apply_init_config(&mut self) -> Result<()> {
@@ -1712,14 +1772,21 @@ impl ChewingTextService {
     /// Applys config changes that should be effective at runtime
     fn apply_runtime_config(&mut self) -> Result<()> {
         let cfg = &self.cfg.chewing_tsf;
-        self.kbtype = KeyboardLayoutCompat::try_from(cfg.keyboard_layout as u8)
+        let kbtype = KeyboardLayoutCompat::try_from(cfg.keyboard_layout as u8)
             .unwrap_or(KeyboardLayoutCompat::Default);
+        if kbtype != self.kbtype {
+            self.chewing_editor
+                .set_syllable_editor(syl_editor_from_kbtype(kbtype));
+        }
+        self.kbtype = kbtype;
         self.keymap = keymap_from_kbtype(self.kbtype);
         if cfg.simulate_english_layout != 0 {
             let sim = SimulatedKeyboard::from(cfg.simulate_english_layout);
             self.keymap = sim.into();
         }
-        self.chewing_editor = Self::build_editor_from_cfg(cfg)?;
+        // In place: the editor (and its dictionaries, the text being typed, the full shape
+        // mode, ...) is kept. It used to be rebuilt here, on every thread focus change.
+        Self::apply_editor_options(&mut self.chewing_editor, cfg);
         let _ = self.update_lang_buttons();
         let keybindings = cfg
             .keybind
@@ -1727,10 +1794,6 @@ impl ChewingTextService {
             .filter_map(|kb| Keybinding::try_from(kb).ok())
             .collect();
         self.keybindings = keybindings;
-        // the editor was rebuilt: put the active domain phrases back
-        if !self.domain.phrases.is_empty() {
-            self.apply_domain_phrases();
-        }
         Ok(())
     }
 

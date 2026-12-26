@@ -94,12 +94,20 @@ impl FileLog {
 impl Append for FileLog {
     fn append(&self, record: &Record, diags: &[Box<dyn Diagnostic>]) -> Result<(), Error> {
         use std::io::Write;
+        // Only our own crates: the HTTP/TLS libraries used by the update check are very
+        // chatty at debug level and say nothing about the input method.
+        if !record.target().starts_with("chewing") {
+            return Ok(());
+        }
         if let Ok(bytes) = self.layout.format(record, diags)
             && let Ok(mut f) = self.file.lock()
         {
-            let _ = f.write_all(self.prefix.as_bytes());
-            let _ = f.write_all(&bytes);
-            let _ = f.write_all(b"\n");
+            // one write per line: the file is unbuffered and shared by every application
+            let mut line = Vec::with_capacity(self.prefix.len() + bytes.len() + 1);
+            line.extend_from_slice(self.prefix.as_bytes());
+            line.extend_from_slice(&bytes);
+            line.push(b'\n');
+            let _ = f.write_all(&line);
         }
         Ok(())
     }

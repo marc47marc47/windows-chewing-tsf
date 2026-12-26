@@ -200,6 +200,31 @@ impl HistoryDict {
             })
         })
     }
+    /// Replaces the content of this dictionary with the content of `other`.
+    ///
+    /// Every clone of this dictionary sees the new content. `other` must have been read with
+    /// the same [`StringTable`] so that its word ids stay meaningful. Returns `false` (and
+    /// changes nothing) when `other` is still shared with another owner.
+    pub fn replace_with(&self, other: HistoryDict) -> bool {
+        let Ok(lock) = Arc::try_unwrap(other.inner) else {
+            return false;
+        };
+        let incoming = lock
+            .into_inner()
+            .expect("Unable to take HistoryDict content");
+        let mut dst = self
+            .inner
+            .write()
+            .expect("Unable to acquire HistoryDict writer lock");
+        dst.half_life = incoming.half_life;
+        dst.generation = incoming.generation;
+        dst.unigrams = incoming.unigrams;
+        dst.bigrams = incoming.bigrams;
+        dst.unigram_total = incoming.unigram_total;
+        dst.unigram_total_last_gen = incoming.unigram_total_last_gen;
+        dst.bigram_totals = incoming.bigram_totals;
+        true
+    }
     pub fn to_writer<W: Write>(&self, writer: W) -> Result<(), HistoryDictError> {
         expect_error("Unable to serialize the history dictionary", || {
             let lock = self

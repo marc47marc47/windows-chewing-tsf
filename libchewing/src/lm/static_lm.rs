@@ -95,8 +95,9 @@ struct StaticLmInner {
     /// Cumulative entry counts: row_index[i+1] - row_index[i] = nnz in row i.
     row_index: Box<[u32]>,
 
-    /// Quantized log-probabilities, one per entry.
-    values: Box<[u8]>,
+    /// Quantized log-probabilities, one 4-bit value per entry, two entries per byte (high
+    /// nibble first), exactly as stored in the file. See [`StaticLmInner::value`].
+    packed_values: Box<[u8]>,
 
     /// Column storage - either decoded or raw varints depending on load mode.
     cols: ColStorage,
@@ -117,6 +118,14 @@ enum ColStorage {
     },
 }
 
+impl StaticLmInner {
+    /// The quantized value of entry `idx`: even entries are the high nibble of their byte.
+    fn value(&self, idx: usize) -> Option<u8> {
+        let byte = *self.packed_values.get(idx / 2)?;
+        Some(if idx % 2 == 0 { byte >> 4 } else { byte & 0x0F })
+    }
+}
+
 impl StaticLm {
     pub fn new() -> StaticLm {
         StaticLm {
@@ -125,7 +134,7 @@ impl StaticLm {
                 bigram_cb: Codebook::uniform_default(BIGRAM_LEVELS),
                 unigrams: Box::new([]),
                 row_index: Box::new([]),
-                values: Box::new([]),
+                packed_values: Box::new([]),
                 cols: ColStorage::Decoded(Box::new([])),
             }),
         }
@@ -197,19 +206,11 @@ impl StaticLm {
                 .read_data_exact(col_deltas_len as usize)?
                 .into_boxed_slice();
 
+            // Kept packed: unpacking to one byte per entry doubles the memory of the largest
+            // array of the model for no measurable gain.
             let packed_values = decoder
                 .read_data_exact((num_values as usize + 1) / 2)?
                 .into_boxed_slice();
-
-            // Unpack
-            let mut values = Vec::with_capacity(num_values as usize);
-            for byte in packed_values.into_iter() {
-                values.push(byte >> 4);
-                if values.len() < num_values as usize {
-                    values.push(byte & 0x0F);
-                }
-            }
-            let values: Box<[u8]> = values.into_boxed_slice();
 
             // Build column storage based on load mode
             let cols = match mode {
@@ -235,7 +236,7 @@ impl StaticLm {
                     bigram_cb,
                     unigrams,
                     row_index,
-                    values,
+                    packed_values,
                     cols,
                 }),
             })
@@ -283,11 +284,10 @@ impl StaticLm {
         let row_end = *self.inner.row_index.get(row as usize + 1)? as usize;
 
         let cols = &decoded[row_start..row_end];
-        let vals = &self.inner.values[row_start..row_end];
 
         cols.binary_search(&col)
             .ok()
-            .map(|pos| vals[pos])
+            .and_then(|pos| self.inner.value(row_start + pos))
             .map(|q| self.inner.bigram_cb.unquantize(q))
     }
 
@@ -318,11 +318,10 @@ impl StaticLm {
             offset += consumed;
 
             if abs_col == col {
-                return Some(
-                    self.inner
-                        .bigram_cb
-                        .unquantize(self.inner.values[entry_idx]),
-                );
+                return self
+                    .inner
+                    .value(entry_idx)
+                    .map(|q| self.inner.bigram_cb.unquantize(q));
             }
             // Since columns are sorted, we can stop early
             if abs_col > col {

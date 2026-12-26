@@ -42,6 +42,15 @@ pub(crate) fn get_check_update_config() -> Result<CheckUpdateConfig, UpdateError
     })
 }
 
+/// Reads only the time of the last check, without creating or changing anything.
+pub(crate) fn get_last_update_check_time() -> Option<u64> {
+    CURRENT_USER
+        .open(r"Software\ChewingTextService")
+        .ok()?
+        .get_u64("LastUpdateCheckTime")
+        .ok()
+}
+
 pub(crate) fn set_update_info_url(url: &str) -> Result<(), UpdateError> {
     expect_error("Failed to set update info URL", || {
         let value = "UpdateInfoUrl";

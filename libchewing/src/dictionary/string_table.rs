@@ -146,6 +146,24 @@ impl StringTable {
             })
         })
     }
+    /// Returns a table that shares the read-only static strings with `self` but starts with
+    /// its own, empty set of interned strings.
+    ///
+    /// The static part is the large one; sharing it lets several editors in one process use a
+    /// single copy while their user words (and the ids given to them) stay independent.
+    pub fn share_static(&self) -> StringTable {
+        StringTable {
+            inner_ro: self.inner_ro.clone(),
+            inner_mut: Arc::new(RwLock::new(StringTableInnerMut {
+                vec: vec![],
+                map: BTreeMap::new(),
+            })),
+        }
+    }
+    /// Returns true when both tables share the same static strings.
+    pub fn shares_static_with(&self, other: &StringTable) -> bool {
+        Arc::ptr_eq(&self.inner_ro, &other.inner_ro)
+    }
     /// Returns the number of strings in the table
     pub fn len(&self) -> usize {
         let ro = self.inner_ro.as_ref();
