@@ -108,6 +108,11 @@ extern "system" fn DllMain(
                     })
                     .apply();
             }
+            // A panic that reaches a COM method aborts the host application; leave at least
+            // its message and location in the log.
+            std::panic::set_hook(Box::new(|info| {
+                log::error!("panic: {info}");
+            }));
             log::info!("chewing_tip.dll loaded");
         }
     }

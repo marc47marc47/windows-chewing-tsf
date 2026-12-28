@@ -26,6 +26,7 @@ use crate::{
 use self::chewing::ChewingTextService;
 use self::display_attribute::{EnumTfDisplayAttributeInfo, get_display_attribute_info};
 use self::key_event::SystemKeyboardEvent;
+use self::resources::ID_MODE_ICON;
 
 mod app_context;
 mod chewing;
@@ -145,7 +146,30 @@ impl ITfFunctionProvider_Impl for TextService_Impl {
 
 impl IFnRunCommand_Impl for TextService_Impl {
     unsafe fn on_command(&self, id: u32, cmd_type: CommandType) {
-        let mut borrowed_ts = self.inner.borrow_mut();
+        let _fp = FpGuard::enter();
+        let (id, cmd_type) = if matches!(cmd_type, CommandType::RightClick) {
+            if id != ID_MODE_ICON {
+                return;
+            }
+            // The popup menu runs its own message loop. While it is open TSF keeps calling
+            // us (focus changes, deactivation, ...), so nothing may stay borrowed here: a
+            // nested `borrow_mut` panics, and a panic in a COM method aborts the host
+            // application.
+            let menu = match self.inner.try_borrow() {
+                Ok(ts) => ts.as_ref().map(|ts| ts.popup_menu()),
+                Err(_) => None,
+            };
+            let Some(chosen) = menu.and_then(chewing::track_popup_menu) else {
+                return;
+            };
+            (chosen, CommandType::Menu)
+        } else {
+            (id, cmd_type)
+        };
+        let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+            debug!(id; "nested call - command dropped");
+            return;
+        };
         let Some(ts) = borrowed_ts.as_mut() else {
             return;
         };
@@ -181,8 +205,12 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             }
 
             self.tid.set(tid);
-            let mut ts = self.inner.borrow_mut();
-            let mut thread_cookies = self.thread_cookies.borrow_mut();
+            let (Ok(mut ts), Ok(mut thread_cookies)) =
+                (self.inner.try_borrow_mut(), self.thread_cookies.try_borrow_mut())
+            else {
+                error!("activate called while the text service is busy - ignored");
+                return Ok(());
+            };
             let thread_mgr = ptim.ok()?;
             let composition_sink: InterfaceRef<ITfCompositionSink> = self.as_interface_ref();
             let cts =
@@ -241,9 +269,18 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                 }
                 self.pimedpi.set(null_mut());
             }
+            // Take the service out and release the borrow at once: the calls below go back
+            // into TSF, which may call us again.
+            let ts = match self.inner.try_borrow_mut() {
+                Ok(mut inner) => inner.take(),
+                Err(_) => {
+                    error!("deactivate called while the text service is busy - ignored");
+                    return Ok(());
+                }
+            };
             let thread_cookies = self.thread_cookies.take();
 
-            if let Some(ts) = self.inner.borrow_mut().take() {
+            if let Some(ts) = ts {
                 let thread_mgr = ts.deactivate();
 
                 // Remove event sinks
@@ -304,9 +341,11 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         if self.key_busy.get() {
             return Ok(());
         }
-        let mut borrowed_ts = self.inner.borrow_mut();
+        let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+            debug!("nested call - skip on_set_focus");
+            return Ok(());
+        };
         let Some(ts) = borrowed_ts.as_mut() else {
-            debug!("nested borrow - abort on_set_focus");
             return Ok(());
         };
         if pdimfocus.is_null() {
@@ -336,7 +375,10 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         let _fp = FpGuard::enter();
         debug!("on_set_thread_focus");
-        let mut borrowed_ts = self.inner.borrow_mut();
+        let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+            debug!("nested call - skip on_set_thread_focus");
+            return Ok(());
+        };
         let Some(ts) = borrowed_ts.as_mut() else {
             return Ok(());
         };
@@ -375,7 +417,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let _fp = FpGuard::enter();
         debug!(wparam:?, lparam:?; "on_test_keydown");
         let should_handle = {
-            let mut borrowed_ts = self.inner.borrow_mut();
+            let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+                debug!("nested call - key not handled");
+                return Ok(FALSE);
+            };
             let Some(ts) = borrowed_ts.as_mut() else {
                 return Ok(FALSE);
             };
@@ -396,7 +441,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let _fp = FpGuard::enter();
         debug!(wparam:?, lparam:?; "on_test_keyup");
         let should_handle = {
-            let mut borrowed_ts = self.inner.borrow_mut();
+            let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+                debug!("nested call - key not handled");
+                return Ok(FALSE);
+            };
             let Some(ts) = borrowed_ts.as_mut() else {
                 return Ok(FALSE);
             };
@@ -424,7 +472,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         debug!(wparam:?, lparam:?; "on_keydown");
         self.key_busy.set(true);
         let handled = {
-            let mut borrowed_ts = self.inner.borrow_mut();
+            let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+                debug!("nested call - key not handled");
+                return Ok(FALSE);
+            };
             let Some(ts) = borrowed_ts.as_mut() else {
                 return Ok(FALSE);
             };
@@ -446,7 +497,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         debug!(wparam:?, lparam:?; "on_keyup");
         self.key_busy.set(false);
         let handled = {
-            let mut borrowed_ts = self.inner.borrow_mut();
+            let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
+                debug!("nested call - key not handled");
+                return Ok(FALSE);
+            };
             let Some(ts) = borrowed_ts.as_mut() else {
                 return Ok(FALSE);
             };
@@ -511,13 +565,14 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
         let _fp = FpGuard::enter();
         if let Some(rguid) = unsafe { rguid.as_ref() } {
             debug!(rguid:?; "compartment::on_change");
-            if self
-                .inner
-                .borrow()
+            let Ok(borrowed_ts) = self.inner.try_borrow() else {
+                debug!("reentrent detected - abort compartment::on_change");
+                return Ok(());
+            };
+            if borrowed_ts
                 .as_ref()
                 .is_some_and(|ts| ts.should_sync_keyboard_openclose())
             {
-                let borrowed_ts = self.inner.borrow();
                 let Some(ts) = borrowed_ts.as_ref() else {
                     error!("text_service is not initialized");
                     return Ok(());
@@ -534,6 +589,7 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                     }
                 }
             } else {
+                drop(borrowed_ts);
                 let Ok(mut borrowed_ts) = self.inner.try_borrow_mut() else {
                     debug!("reentrent detected - abort compartment::on_change");
                     return Ok(());

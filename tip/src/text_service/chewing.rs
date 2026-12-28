@@ -28,7 +28,7 @@ use chewing_tip_core::shell::open_url;
 use log::{debug, error, info};
 use scoped_error::impl_context_error;
 use scoped_error::{ErrorExt, expect_error};
-use windows::Win32::Foundation::{GetLastError, HINSTANCE, POINT, RECT};
+use windows::Win32::Foundation::{HINSTANCE, POINT, RECT};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
@@ -1191,34 +1191,17 @@ impl ChewingTextService {
         Ok(())
     }
 
+    pub(super) fn popup_menu(&self) -> HMENU {
+        self.popup_menu
+    }
+
+    /// Runs a command of the language bar buttons or of the menu.
+    ///
+    /// The right click menu is shown by the caller ([`track_popup_menu`]), which must not
+    /// keep the text service borrowed while the menu is open.
     pub(super) fn on_command(&mut self, id: u32, cmd_type: CommandType) {
         if matches!(cmd_type, CommandType::RightClick) {
-            if id == ID_MODE_ICON {
-                let mut pos = POINT::default();
-                let ret = unsafe {
-                    let _ = GetCursorPos(&mut pos);
-                    TrackPopupMenu(
-                        self.popup_menu,
-                        TPM_NONOTIFY
-                            | TPM_RETURNCMD
-                            | TPM_LEFTALIGN
-                            | TPM_BOTTOMALIGN
-                            | TPM_LEFTBUTTON,
-                        pos.x,
-                        pos.y,
-                        None,
-                        GetFocus(),
-                        None,
-                    )
-                };
-                if ret.as_bool() {
-                    self.on_command(ret.0 as u32, CommandType::Menu);
-                } else {
-                    let last_error = unsafe { GetLastError() };
-                    let hresult = last_error.to_hresult();
-                    error!("unable to open popup menu: {}", hresult.message());
-                }
-            }
+            debug!(id; "right click is handled by the caller");
         } else {
             match id {
                 ID_SWITCH_LANG => {
@@ -1855,6 +1838,28 @@ impl ChewingTextService {
         };
         evt
     }
+}
+
+/// Shows the right click menu at the cursor and returns the chosen command, if any.
+///
+/// This runs a modal message loop: TSF can call back into the text service (focus change,
+/// deactivation, ...) before it returns, so the caller must not hold a borrow of it.
+pub(super) fn track_popup_menu(menu: HMENU) -> Option<u32> {
+    let mut pos = POINT::default();
+    let ret = unsafe {
+        let _ = GetCursorPos(&mut pos);
+        TrackPopupMenu(
+            menu,
+            TPM_NONOTIFY | TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_LEFTBUTTON,
+            pos.x,
+            pos.y,
+            None,
+            GetFocus(),
+            None,
+        )
+    };
+    // With TPM_RETURNCMD zero means that nothing was chosen (or the menu could not be shown).
+    (ret.0 > 0).then_some(ret.0 as u32)
 }
 
 /// Reentrant prone operations can only be done via this type to ensure
